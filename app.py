@@ -202,6 +202,12 @@ with st.sidebar:
     )
     song_duration = st.slider("⏱️ Synthesis Window (Seconds)", min_value=30, max_value=120, value=60, step=15)
 
+    st.divider()
+    st.markdown("#### 🛡️ Live Demo Backup")
+    backup_audio = st.file_uploader("Load backup audio (.wav/.mp3) for DSP analysis", type=["wav", "mp3"])
+    if backup_audio is not None:
+        st.session_state.audio_bytes = backup_audio.read()
+        st.info("Backup master loaded into DSP bus.")
 # ==========================================
 # 4. BULLETPROOF AI SONGWRITER & EMOTION ENGINE
 # ==========================================
@@ -277,40 +283,64 @@ def generate_song_plan(key, prompt, genre, instruments, vocal_vibe):
     raise Exception(f"API Error: {last_err}")
 
 # ==========================================
-# 5. ACE-STEP 3.5B NEURAL AUDIO SYNTHESIS
+# 5. ACE-STEP v1.5 NEURAL AUDIO SYNTHESIS
 # ==========================================
 def generate_real_ai_song_acestep(style_prompt, lyrics_text, duration_sec, is_instrumental=False):
-    client = Client("ACE-Step/ACE-Step")
-    final_lyrics = "[instrumental]" if is_instrumental else lyrics_text
-    
-    result = client.predict(
-        audio_duration=float(duration_sec),
-        prompt=style_prompt,
-        lyrics=final_lyrics,
-        infer_step=60,
-        guidance_scale=15,
-        scheduler_type="euler",
-        cfg_type="apg",
-        omega_scale=10,
-        manual_seeds=None,
-        guidance_interval=0.5,
-        guidance_interval_decay=0,
-        min_guidance_scale=3,
-        use_erg_tag=True,
-        use_erg_lyric=True,
-        use_erg_diffusion=True,
-        oss_steps=None,
-        guidance_scale_text=0,
-        guidance_scale_lyric=0,
-        audio2audio_enable=False,
-        ref_audio_strength=0.5,
-        ref_audio_input=None,
-        lora_name_or_path="none",
-        api_name="/__call__"
-    )
-    audio_filepath = result[0] if isinstance(result, (list, tuple)) else result
-    with open(audio_filepath, "rb") as f:
-        return f.read()
+    import base64
+    import os
+    import urllib.request
+
+    final_lyrics = "[Instrumental]" if is_instrumental else lyrics_text
+    client = Client("victor/ace-step-jam")
+
+    api_info = client.view_api(return_format="dict")
+    endpoints = api_info.get("named_endpoints", {})
+    target_api = "/generate" if "/generate" in endpoints else next(iter(endpoints.keys()))
+
+    kwargs = {}
+    for p in endpoints[target_api].get("parameters", []):
+        pname = p.get("parameter_name")
+        if not pname:
+            continue
+        low = pname.lower()
+        if low in ("prompt", "caption", "tags", "description"):
+            kwargs[pname] = style_prompt
+        elif "lyric" in low:
+            kwargs[pname] = final_lyrics
+        elif "duration" in low:
+            kwargs[pname] = float(duration_sec)
+        elif p.get("parameter_has_default"):
+            kwargs[pname] = p.get("parameter_default")
+        elif "step" in low:
+            kwargs[pname] = 8
+        elif "guidance" in low:
+            kwargs[pname] = 7.0
+        elif "seed" in low:
+            kwargs[pname] = -1
+        elif "lora" in low and "weight" in low:
+            kwargs[pname] = 1.0
+        elif "lora" in low:
+            kwargs[pname] = ""
+
+    result = client.predict(**kwargs, api_name=target_api)
+
+    item = result[0] if isinstance(result, (list, tuple)) else result
+    if isinstance(item, dict):
+        item = item.get("path") or item.get("audio") or item.get("url")
+    if isinstance(item, str) and item.strip().startswith("{"):
+        parsed = json.loads(item)
+        item = parsed.get("audio") or parsed.get("path") or item
+
+    if isinstance(item, str) and "base64," in item:
+        return base64.b64decode(item.split("base64,", 1)[1])
+    if isinstance(item, str) and os.path.exists(item):
+        with open(item, "rb") as f:
+            return f.read()
+    if isinstance(item, str) and item.startswith(("http://", "https://")):
+        with urllib.request.urlopen(item) as resp:
+            return resp.read()
+
+    raise ValueError(f"Unexpected audio output from Space: {type(item).__name__}")
 
 # ==========================================
 # 6. ADVANCED DSP & PSYCHOACOUSTIC TELEMETRY SUITE
@@ -476,7 +506,7 @@ if st.button("🚀 EXECUTE PIPELINE: SYNTHESIZE VOCALS, BAND & DSP TELEMETRY", u
                     is_instrumental=is_inst
                 )
             except Exception as e:
-                st.error(f"Cloud GPU Queue Busy: {e}. Wait 15 seconds and click Execute again!")
+             st.error(f"Audio Synthesis Error ({type(e).__name__}): {e}")
 
 # ==========================================
 # 8. STUDIO OUTPUT & TECHNICAL TELEMETRY
@@ -568,3 +598,4 @@ if st.session_state.song_data:
         st.write("")
         st.markdown("### 🔬 Multi-Track DSP & Spectral Decomposition Suite (`Librosa HPSS + STFT`)")
         st.pyplot(fig_dsp)
+        
