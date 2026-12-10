@@ -145,7 +145,7 @@ with st.sidebar:
     genre = st.selectbox("Genre", genre_options, key="genre_select")
     instruments = st.multiselect("Instruments", instrument_options, key="instruments_select")
     vocal_style = st.selectbox("Vocal Style", vocal_options, key="vocal_select")
-    song_duration = st.slider("Duration (seconds)", min_value=15, max_value=120, step=5, key="duration_slider")
+    song_duration = st.slider("Duration (seconds)", min_value=15, max_value=30, step=5, key="duration_slider")
     st.caption("Free ZeroGPU: use 15-20s (longer can exceed daily quota).")
 
     st.divider()
@@ -154,6 +154,8 @@ with st.sidebar:
     if backup_audio is not None:
         if st.button("Load Backup Audio", use_container_width=True):
             st.session_state.audio_bytes = backup_audio.getvalue()
+            st.session_state.song_data = None
+            st.session_state["audio_is_demo_fallback"] = False
             st.caption("Loaded backup file into audio analyzer.")
 
 # ==========================================
@@ -240,6 +242,18 @@ def detect_audio_format(audio_bytes):
     return "mp3", "audio/mpeg"
 
 
+def _safe_int(value, default, min_v=None, max_v=None):
+    try:
+        num = int(float(str(value).strip().replace("%", "")))
+    except Exception:
+        num = default
+    if min_v is not None:
+        num = max(min_v, num)
+    if max_v is not None:
+        num = min(max_v, num)
+    return num
+
+
 def _synth_local_demo_wav(style_prompt, lyrics_text, duration_sec, bpm=120):
     sr = 22050
     duration_sec = max(10, min(int(duration_sec), 60))
@@ -247,7 +261,7 @@ def _synth_local_demo_wav(style_prompt, lyrics_text, duration_sec, bpm=120):
     audio = np.zeros_like(t)
 
     # simple chord pad based on bpm
-    beat = 60.0 / max(60, int(bpm))
+    beat = 60.0 / max(40, _safe_int(bpm, 120, 40, 240))
     roots = [220.0, 196.0, 174.6, 196.0]  # A3 G3 F3 G3-ish
     for i, root in enumerate(roots):
         start = int(i * beat * 2 * sr)
@@ -358,27 +372,27 @@ def generate_real_ai_song_acestep(
 
                 if comp_low in ("audio", "file") or "filepath" in py_type:
                     kwargs[pname] = None
-                elif name_low == "simple_query_input" or "simple" in label_low:
-                    kwargs[pname] = ""
+                elif name_low == "simple_query_input" or name_low.startswith("simple_"):
+                    kwargs[pname] = "" if py_type == "str" else default_val
                 elif "duration" in name_low or "duration" in label_low or "audio_length" in name_low:
                     kwargs[pname] = float(duration_sec)
                 elif name_low == "bpm" or label_low == "bpm":
                     kwargs[pname] = int(bpm) if py_type == "int" else (float(bpm) if py_type == "float" else str(bpm))
-                elif "generation" in label_low and "mode" in label_low:
+                elif name_low == "generation_mode" or ("generation" in label_low and "mode" in label_low):
                     kwargs[pname] = "custom"
-                elif "task" in label_low and "type" in label_low:
+                elif name_low in ("task_type", "param_23") or ("task" in label_low and "type" in label_low):
                     kwargs[pname] = "text2music"
-                elif name_low in ("prompt", "tags", "caption") or any(
+                elif name_low in ("prompt", "tags", "caption", "param_4") or any(
                     k in label_low for k in ("caption", "prompt", "style", "tags")
                 ):
                     kwargs[pname] = style_prompt
-                elif "lyric" in name_low or "lyric" in label_low:
+                elif name_low in ("lyrics", "param_5") or "lyric" in name_low or "lyric" in label_low:
                     kwargs[pname] = final_lyrics
                 elif "instrumental" in name_low or "instrumental" in label_low:
                     kwargs[pname] = bool(is_instrumental)
-                elif name_low in ("format", "audio_format", "output_format"):
+                elif name_low in ("format", "audio_format", "output_format", "param_30") or "audio format" in label_low:
                     kwargs[pname] = "mp3"
-                elif name_low in ("manual_seeds", "seed") or "seed" in label_low:
+                elif name_low in ("manual_seeds", "seed") or (("seed" in label_low or "seed" in name_low) and "random" not in name_low):
                     kwargs[pname] = "" if py_type == "str" else default_val
                 elif has_default:
                     kwargs[pname] = default_val
@@ -434,10 +448,12 @@ def generate_real_ai_song_acestep(
             continue
 
     # Last-resort so the demo still works when HF Spaces are quota-limited/down.
+    err_summary = " | ".join(errors[-2:])[:300] if errors else "unknown error"
+    reason = "ZeroGPU quota/availability limited" if quota_hit else "HF Space unavailable/error"
     try:
         import streamlit as _st
         _st.session_state["audio_is_demo_fallback"] = True
-        _st.session_state["audio_fallback_reason"] = "HF Space unavailable/quota-limited"
+        _st.session_state["audio_fallback_reason"] = f"{reason}: {err_summary}"
     except Exception:
         pass
     return _synth_local_demo_wav(style_prompt, lyrics_text, duration_sec, bpm=bpm)
@@ -628,16 +644,18 @@ if st.button("Generate Track", use_container_width=True):
         with st.spinner("Generating audio (ACE-Step). Free ZeroGPU can be limited; using 15-20s is best..."):
             try:
                 st.session_state["audio_is_demo_fallback"] = False
+                st.session_state["audio_fallback_reason"] = ""
                 st.session_state.audio_bytes = generate_real_ai_song_acestep(
                     style_prompt=style_prompt,
                     lyrics_text=data.get("lyrics", ""),
                     duration_sec=song_duration,
                     is_instrumental=is_inst,
                     hf_token=hf_token,
-                    bpm=int(data.get("bpm", 120)),
+                    bpm=_safe_int(data.get("bpm", 120), 120, 40, 240),
                 )
                 if st.session_state.get("audio_is_demo_fallback"):
-                    st.warning("HF ACE-Step was unavailable/quota-limited, so a local demo audio preview was generated (lyrics/chords/analysis still match your prompt).")
+                    reason = st.session_state.get("audio_fallback_reason", "HF Space unavailable/quota-limited")
+                    st.warning(f"HF ACE-Step unavailable, so a local demo audio preview was generated. ({reason})")
             except Exception as e:
                 st.error(f"Audio generation failed ({type(e).__name__}): {e}")
 
