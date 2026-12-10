@@ -4,6 +4,8 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import urllib.error
 import urllib.request
@@ -31,6 +33,8 @@ if "song_data" not in st.session_state:
     st.session_state.song_data = None
 if "audio_bytes" not in st.session_state:
     st.session_state.audio_bytes = None
+if "original_audio_bytes" not in st.session_state:
+    st.session_state.original_audio_bytes = None
 if "history" not in st.session_state:
     st.session_state.history = []
 if "prompt_text" not in st.session_state:
@@ -517,6 +521,83 @@ def _load_audio_bytes_safe(audio_bytes, max_duration=120):
                 os.remove(tmp_path)
 
 
+def _ffmpeg_path():
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
+    common = r"C:\Users\zx600\Downloads\ffmpeg-2025-06-08-git-5fea5e3e11-essentials_build\bin\ffmpeg.exe"
+    return common if os.path.exists(common) else None
+
+
+def postprocess_audio_bytes(audio_bytes, trim_start=0.0, trim_end=None, fade_in_ms=0, fade_out_ms=0, normalize=False, target_peak=0.95):
+    y, sr = _load_audio_bytes_safe(audio_bytes, max_duration=None)
+    if y is None or y.size == 0:
+        raise ValueError("Decoded audio buffer is empty.")
+    duration = len(y) / sr
+    start = max(0.0, min(float(trim_start), duration))
+    end = duration if trim_end is None else max(start, min(float(trim_end), duration))
+    y = y[int(start * sr):int(end * sr)]
+    if y.size == 0:
+        raise ValueError("Trim range is empty.")
+    fi = max(0, int(sr * (fade_in_ms / 1000.0)))
+    fo = max(0, int(sr * (fade_out_ms / 1000.0)))
+    if fi > 0:
+        n = min(fi, len(y))
+        y[:n] *= np.linspace(0.0, 1.0, n, endpoint=False)
+    if fo > 0:
+        n = min(fo, len(y))
+        y[-n:] *= np.linspace(1.0, 0.0, n, endpoint=True)
+    if normalize:
+        peak = float(np.max(np.abs(y))) or 1.0
+        y = y * (float(target_peak) / peak)
+    y = np.clip(y, -1.0, 1.0)
+    return y, sr
+
+
+def encode_audio_bytes(y, sr, fmt="wav"):
+    fmt = (fmt or "wav").lower()
+    if fmt == "wav":
+        buf = io.BytesIO()
+        import wave
+        pcm = (np.clip(y, -1.0, 1.0) * 32767).astype(np.int16)
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(int(sr))
+            wf.writeframes(pcm.tobytes())
+        return buf.getvalue(), "audio/wav", "wav"
+
+    if fmt != "mp3":
+        raise ValueError("Unsupported export format.")
+
+    ffmpeg = _ffmpeg_path()
+    if not ffmpeg:
+        raise RuntimeError("MP3 export needs ffmpeg (not found). Export WAV instead.")
+    in_wav = out_mp3 = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp_in:
+            import wave
+            pcm = (np.clip(y, -1.0, 1.0) * 32767).astype(np.int16)
+            with wave.open(tmp_in, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(int(sr))
+                wf.writeframes(pcm.tobytes())
+            in_wav = tmp_in.name
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp_out:
+            out_mp3 = tmp_out.name
+        cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", in_wav, "-codec:a", "libmp3lame", "-b:a", "192k", out_mp3]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or "ffmpeg failed").strip()[:400])
+        with open(out_mp3, "rb") as f:
+            return f.read(), "audio/mpeg", "mp3"
+    finally:
+        for p in (in_wav, out_mp3):
+            if p and os.path.exists(p):
+                os.remove(p)
+
+
 def analyze_and_plot_dsp_suite(audio_bytes):
     y, sr = _load_audio_bytes_safe(audio_bytes, max_duration=120)
     if y is None or y.size == 0:
@@ -653,6 +734,7 @@ if st.button("Generate Track", use_container_width=True):
                     hf_token=hf_token,
                     bpm=_safe_int(data.get("bpm", 120), 120, 40, 240),
                 )
+                st.session_state.original_audio_bytes = st.session_state.audio_bytes
                 if st.session_state.get("audio_is_demo_fallback"):
                     reason = st.session_state.get("audio_fallback_reason", "HF Space unavailable/quota-limited")
                     st.warning(f"HF ACE-Step unavailable, so a local demo audio preview was generated. ({reason})")
@@ -826,6 +908,84 @@ if st.session_state.song_data or st.session_state.audio_bytes:
         st.pyplot(fig_dsp)
         plt.close(fig_dsp)
 
+    if st.session_state.audio_bytes:
+        st.write("")
+        st.markdown("### Audio Post-Processing")
+        try:
+            y_len, sr_len = _load_audio_bytes_safe(st.session_state.audio_bytes, max_duration=None)
+            dur = max(0.1, float(len(y_len) / sr_len))
+        except Exception as e:
+            dur = 30.0
+            st.warning(f"Could not read audio for editing: {e}")
+            y_len = None
+
+        p1, p2, p3, p4 = st.columns(4)
+        with p1:
+            trim_start = st.number_input("Trim start (s)", min_value=0.0, max_value=float(round(dur, 2)), value=0.0, step=0.1)
+        with p2:
+            trim_end = st.number_input("Trim end (s)", min_value=0.0, max_value=float(round(dur, 2)), value=float(round(dur, 2)), step=0.1)
+        with p3:
+            fade_in_ms = st.slider("Fade in (ms)", 0, 5000, 0, 100)
+        with p4:
+            fade_out_ms = st.slider("Fade out (ms)", 0, 5000, 0, 100)
+
+        e1, e2, e3, e4 = st.columns([1, 1, 1, 1])
+        with e1:
+            normalize = st.checkbox("Normalize loudness", value=True)
+        with e2:
+            target_peak = st.slider("Target peak", 0.50, 1.00, 0.95, 0.01)
+        with e3:
+            export_fmt = st.selectbox("Export format", ["wav", "mp3"])
+        with e4:
+            st.caption(f"Duration: {dur:.2f}s")
+
+        b1, b2 = st.columns(2)
+        apply_proc = b1.button("Apply Post-Processing", use_container_width=True)
+        reset_proc = b2.button("Reset to Original Audio", use_container_width=True, disabled=st.session_state.original_audio_bytes is None)
+
+        if reset_proc and st.session_state.original_audio_bytes:
+            st.session_state.audio_bytes = st.session_state.original_audio_bytes
+            st.success("Restored original audio.")
+            st.rerun()
+
+        if apply_proc:
+            try:
+                if trim_end <= trim_start:
+                    st.error("Trim end must be greater than trim start.")
+                else:
+                    y_proc, sr_proc = postprocess_audio_bytes(
+                        st.session_state.audio_bytes,
+                        trim_start=trim_start,
+                        trim_end=trim_end,
+                        fade_in_ms=fade_in_ms,
+                        fade_out_ms=fade_out_ms,
+                        normalize=normalize,
+                        target_peak=target_peak,
+                    )
+                    out_bytes, out_mime, out_ext = encode_audio_bytes(y_proc, sr_proc, fmt=export_fmt)
+                    st.session_state.audio_bytes = out_bytes
+                    st.session_state["last_processed_export"] = {
+                        "bytes": out_bytes,
+                        "mime": out_mime,
+                        "ext": out_ext,
+                        "name": (str((st.session_state.song_data or {}).get("title", "audio")).strip() or "audio"),
+                    }
+                    st.success(f"Processed audio applied ({len(y_proc)/sr_proc:.2f}s, {out_ext.upper()}).")
+                    st.rerun()
+            except Exception as e:
+                st.error(f"Post-processing failed: {e}")
+
+        exp = st.session_state.get("last_processed_export")
+        if exp and exp.get("bytes"):
+            safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", str(exp.get("name", "audio"))).strip("_") or "audio"
+            st.download_button(
+                f"Download Processed .{str(exp.get('ext','wav')).upper()}",
+                data=exp["bytes"],
+                file_name=f"{safe_name}_processed.{exp.get('ext','wav')}",
+                mime=exp.get("mime", "audio/wav"),
+                use_container_width=False,
+            )
+
 if st.session_state.history:
     st.divider()
     st.markdown("### Session History")
@@ -840,7 +1000,7 @@ if st.session_state.history:
             if st.button("Load this version", key=f"load_hist_{i}"):
                 st.session_state.song_data = item.get("song_data")
                 st.session_state.audio_bytes = item.get("audio_bytes")
+                st.session_state.original_audio_bytes = item.get("audio_bytes")
                 st.session_state["audio_is_demo_fallback"] = bool(item.get("is_demo"))
                 st.rerun()
-
 
