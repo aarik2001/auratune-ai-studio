@@ -1,6 +1,6 @@
 import streamlit as st
 from openai import OpenAI
-from gradio_client import Client, handle_file
+from gradio_client import Client
 import os
 import tempfile
 import json
@@ -209,8 +209,9 @@ with st.sidebar:
     st.markdown("#### 🛡️ Live Demo Backup")
     backup_audio = st.file_uploader("Load backup audio (.wav/.mp3) for DSP analysis", type=["wav", "mp3"])
     if backup_audio is not None:
-        st.session_state.audio_bytes = backup_audio.read()
-        st.info("Backup master loaded into DSP bus.")
+        if st.button("📥 Load Backup Into DSP Bus", use_container_width=True):
+            st.session_state.audio_bytes = backup_audio.getvalue()
+            st.success("Backup master loaded into DSP bus.")
 # ==========================================
 # 4. BULLETPROOF AI SONGWRITER & EMOTION ENGINE
 # ==========================================
@@ -286,7 +287,7 @@ def generate_song_plan(key, prompt, genre, instruments, vocal_vibe):
     raise Exception(f"API Error: {last_err}")
 
 # ==========================================
-# 5. ACE-STEP v1.5 NEURAL AUDIO SYNTHESIS
+# 5. ACE-STEP NEURAL AUDIO SYNTHESIS (TEXT-TO-MUSIC ONLY)
 # ==========================================
 def detect_audio_format(audio_bytes):
     """Auto-detects FLAC, WAV, or MP3 so playback and downloads always match the real file."""
@@ -303,112 +304,224 @@ def generate_real_ai_song_acestep(
     duration_sec,
     is_instrumental=False,
     hf_token="",
-    audio_mode="None",
-    uploaded_audio_path=None,
-    seed_strength=0.75
+    bpm=120,
 ):
     import base64
-    import os
     import urllib.request
 
-    final_lyrics = "[Instrumental]" if is_instrumental else lyrics_text
+    token = hf_token.strip() if hf_token and hf_token.strip() else None
 
-    if hf_token and hf_token.strip():
+    candidate_spaces = [
+        "ACE-Music/ACE-Step",
+        "ACE-Music/Ace-Step-v1.5",
+        "multimodalart/Ace-Step-v1.5",
+    ]
+    preferred_endpoints = [
+        "/__call__",
+        "/text2music",
+        "/generation_wrapper",
+        "/generate_music",
+    ]
+
+    errors = []
+
+    for space_id in candidate_spaces:
         try:
-            client = Client("ACE-Music/Ace-Step-v1.5", token=hf_token.strip())
-        except TypeError:
-            client = Client("ACE-Music/Ace-Step-v1.5", hf_token=hf_token.strip())
-    else:
-        client = Client("ACE-Music/Ace-Step-v1.5")
+            client = Client(space_id, token=token)
+            api_info = client.view_api(return_format="dict")
+            endpoints = api_info.get("named_endpoints", {})
 
-    gen_mode = "custom"
-    task_type = "text2music"
-    ref_audio = None
-    src_audio = None
+            ep = next((e for e in preferred_endpoints if e in endpoints), None)
+            if not ep:
+                raise RuntimeError(
+                    f"No supported generation endpoint found. Available: {list(endpoints.keys())}"
+                )
 
-    if uploaded_audio_path and os.path.exists(uploaded_audio_path) and audio_mode != "None":
-        audio_handle = handle_file(uploaded_audio_path)
-        if audio_mode == "Style Reference":
-            ref_audio = audio_handle
-        elif audio_mode == "Audio Seed":
-            gen_mode = "cover"
-            task_type = "cover"
-            src_audio = audio_handle
+            is_v1 = space_id == "ACE-Music/ACE-Step"
+            final_lyrics = ("[inst]" if is_v1 else "[Instrumental]") if is_instrumental else lyrics_text
 
-    result = client.predict(
-        selected_model="acestep-v15-xl-turbo",
-        generation_mode=gen_mode,
-        simple_query_input="",
-        param_4=style_prompt,
-        param_5=final_lyrics,
-        param_9="unknown",
-        param_14=ref_audio,          # Style Reference audio
-        param_15=float(duration_sec),
-        param_16=1,
-        param_17=src_audio,          # Audio Seed source clip
-        param_18="",
-        param_22=float(seed_strength),
-        param_23=task_type,
-        param_30="flac",
-        param_47="vocals",
-        api_name="/generation_wrapper"
-    )
+            params = endpoints[ep].get("parameters", [])
+            kwargs = {}
 
-    item = result[0] if isinstance(result, (list, tuple)) and len(result) > 0 else result
-    if isinstance(item, dict):
-        item = item.get("path") or item.get("audio") or item.get("url")
+            for p in params:
+                pname = p.get("parameter_name")
+                if not pname:
+                    continue
 
-    if item is None:
-        status_msg = result[10] if isinstance(result, (list, tuple)) and len(result) > 10 else "No audio returned"
-        raise RuntimeError(f"ACE-Step returned no audio: {status_msg}")
+                label_low = (p.get("label") or "").lower()
+                name_low = pname.lower()
+                comp_low = (p.get("component") or "").lower()
+                py_type = (p.get("python_type") or {}).get("type", "")
+                has_default = p.get("parameter_has_default", False)
+                default_val = p.get("parameter_default")
 
-    if isinstance(item, str) and "base64," in item:
-        return base64.b64decode(item.split("base64,", 1)[1])
-    if isinstance(item, str) and os.path.exists(item):
-        with open(item, "rb") as f:
-            return f.read()
-    if isinstance(item, str) and item.startswith(("http://", "https://")):
-        with urllib.request.urlopen(item) as resp:
-            return resp.read()
+                # 1. File / Audio upload components -> always disabled (None)
+                if comp_low in ("audio", "file") or "filepath" in py_type:
+                    kwargs[pname] = None
+                # 2. v1.5 simple mode field -> keep empty so custom prompt/lyrics are used
+                elif name_low == "simple_query_input" or "simple" in label_low:
+                    kwargs[pname] = ""
+                # 3. Duration (checked BEFORE generic audio/prompt rules)
+                elif "duration" in name_low or "duration" in label_low:
+                    kwargs[pname] = float(duration_sec)
+                # 4. BPM from Section 4 (if supported by the Space)
+                elif name_low == "bpm" or label_low == "bpm":
+                    kwargs[pname] = int(bpm) if py_type == "int" else (float(bpm) if py_type == "float" else str(bpm))
+                # 5. Generation mode & task type (v1.5)
+                elif "generation" in label_low and "mode" in label_low:
+                    kwargs[pname] = "custom"
+                elif "task" in label_low and "type" in label_low:
+                    kwargs[pname] = "text2music"
+                # 6. Style / tags / prompt
+                elif name_low in ("prompt", "tags", "caption") or any(
+                    k in label_low for k in ("caption", "prompt", "style", "tags")
+                ):
+                    kwargs[pname] = style_prompt
+                # 7. Lyrics
+                elif "lyric" in name_low or "lyric" in label_low:
+                    kwargs[pname] = final_lyrics
+                # 8. Instrumental toggle
+                elif "instrumental" in name_low or "instrumental" in label_low:
+                    kwargs[pname] = bool(is_instrumental)
+                # 9. Everything else -> respect Space default or safe typed fallback
+                elif has_default:
+                    kwargs[pname] = default_val
+                elif py_type == "str":
+                    kwargs[pname] = ""
+                elif py_type == "bool":
+                    kwargs[pname] = False
+                elif py_type in ("int", "float"):
+                    kwargs[pname] = 0
+                else:
+                    kwargs[pname] = None
 
-    raise ValueError(f"Unexpected audio output from Space: {type(item).__name__}")
+            result = client.predict(**kwargs, api_name=ep)
+
+            item = result[0] if isinstance(result, (list, tuple)) and len(result) > 0 else result
+            if isinstance(item, dict):
+                item = item.get("path") or item.get("audio") or item.get("url")
+
+            if item is None:
+                status_msg = (
+                    result[10]
+                    if isinstance(result, (list, tuple)) and len(result) > 10
+                    else str(result)
+                )
+                raise RuntimeError(f"Returned no audio: {status_msg}")
+
+            if isinstance(item, str) and "base64," in item:
+                return base64.b64decode(item.split("base64,", 1)[1])
+            if isinstance(item, str) and os.path.exists(item):
+                with open(item, "rb") as f:
+                    return f.read()
+            if isinstance(item, str) and item.startswith(("http://", "https://")):
+                with urllib.request.urlopen(item) as resp:
+                    return resp.read()
+
+            raise ValueError(f"Unexpected audio output type: {type(item).__name__}")
+
+        except Exception as e:
+            errors.append(f"{space_id}: {e}")
+            continue
+
+    raise RuntimeError("All ACE-Step Spaces failed:\n" + "\n".join(errors))
 
 # ==========================================
 # 6. ADVANCED DSP & PSYCHOACOUSTIC TELEMETRY SUITE
 # ==========================================
-def analyze_and_plot_dsp_suite(wav_bytes, emotion_vector):
+def plot_psychoacoustic_radar(emotion_vector):
+    """Builds the 6-axis Psychoacoustic Radar Chart directly from Section 4's emotion vector."""
+    default_vec = {
+        "Valence": 78,
+        "Arousal": 88,
+        "Tension": 64,
+        "Melancholy": 52,
+        "Drive": 91,
+        "Warmth": 80,
+    }
+    if not isinstance(emotion_vector, dict) or len(emotion_vector) < 4:
+        emotion_vector = default_vec
+
+    labels = list(emotion_vector.keys())
+    values = []
+    for v in emotion_vector.values():
+        try:
+            num = float(str(v).replace("%", "").strip())
+            values.append(max(0.0, min(100.0, num)))
+        except (ValueError, TypeError):
+            values.append(50.0)
+
+    values += values[:1]
+    angles = np.linspace(0, 2 * np.pi, len(labels), endpoint=False).tolist()
+    angles += angles[:1]
+
+    plt.style.use("dark_background")
+    fig_radar, ax_r = plt.subplots(figsize=(4.5, 4.5), subplot_kw=dict(polar=True), facecolor="#080a10")
+    ax_r.set_facecolor("#0d111a")
+    ax_r.set_ylim(0, 100)
+    ax_r.plot(angles, values, color="#00f2fe", linewidth=2.2)
+    ax_r.fill(angles, values, color="#00f2fe", alpha=0.25)
+    ax_r.set_xticks(angles[:-1])
+    ax_r.set_xticklabels(labels, color="#e2e8f0", fontsize=9, fontfamily="monospace", fontweight="bold")
+    ax_r.set_yticklabels([])
+    ax_r.grid(color="#263044", linestyle="--")
+    ax_r.spines["polar"].set_color("#00f2fe")
+    ax_r.set_title("PSYCHOACOUSTIC VECTOR", color="#00f2fe", fontsize=10, fontfamily="monospace", fontweight="bold", pad=15)
+    return fig_radar
+
+
+def _load_audio_bytes_safe(audio_bytes, max_duration=120):
+    """Loads WAV/FLAC/MP3 bytes into Librosa, falling back to a temp file if BytesIO decoding fails."""
+    try:
+        return librosa.load(io.BytesIO(audio_bytes), duration=max_duration)
+    except Exception:
+        ext, _ = detect_audio_format(audio_bytes)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=f".{ext}") as tmp:
+                tmp.write(audio_bytes)
+                tmp_path = tmp.name
+            return librosa.load(tmp_path, duration=max_duration)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+
+def analyze_and_plot_dsp_suite(audio_bytes):
     """
-    Runs deep Digital Signal Processing (DSP) analysis on the generated audio track:
+    Runs Digital Signal Processing (DSP) analysis on the generated/loaded audio track:
     1. Waveform + Dynamic RMS Envelope
     2. 12-Tone Chromagram (Pitch Class Energy)
     3. Harmonic vs. Percussive Source Separation (HPSS)
     4. Spectral Centroid & Rolloff Bandwidth
-    Plus a 6-Axis Psychoacoustic Radar Chart!
     """
-    y, sr = librosa.load(io.BytesIO(wav_bytes), duration=60)
-    
+    y, sr = _load_audio_bytes_safe(audio_bytes, max_duration=120)
+    if y is None or y.size == 0:
+        raise ValueError("Decoded audio buffer is empty.")
+
     # 1. Core Signal Telemetry
     rms = librosa.feature.rms(y=y)[0]
     times = librosa.times_like(rms, sr=sr)
     cent = librosa.feature.spectral_centroid(y=y, sr=sr)[0]
     rolloff = librosa.feature.spectral_rolloff(y=y, sr=sr, roll_percent=0.85)[0]
     zcr = librosa.feature.zero_crossing_rate(y=y)[0]
-    
+
     # 2. Harmonic-Percussive Source Separation (HPSS)
     y_harmonic, y_percussive = librosa.effects.hpss(y)
     rms_harm = librosa.feature.rms(y=y_harmonic)[0]
     rms_perc = librosa.feature.rms(y=y_percussive)[0]
-    
+
     # 3. 12-Tone Chromagram
     chroma = librosa.feature.chroma_stft(y=y_harmonic, sr=sr)
-    
+
     # 4. Mastering Engineering Metrics
     peak_amp = float(np.max(np.abs(y)))
     rms_mean = float(np.mean(rms))
     lufs_est = round(20 * np.log10(rms_mean + 1e-9) - 0.691, 1)
     crest_db = round(20 * np.log10((peak_amp / (rms_mean + 1e-9)) + 1e-9), 1)
     tempo_est, _ = librosa.beat.beat_track(y=y_percussive, sr=sr)
-    detected_bpm = round(float(np.ndim(tempo_est) and tempo_est[0] or tempo_est), 1)
+    tempo_arr = np.atleast_1d(tempo_est)
+    detected_bpm = round(float(tempo_arr[0]) if tempo_arr.size > 0 else 0.0, 1)
 
     # --- BUILD 4-PANEL OSCILLOSCOPE FIGURE ---
     plt.style.use("dark_background")
@@ -426,7 +539,7 @@ def analyze_and_plot_dsp_suite(wav_bytes, emotion_vector):
 
     # Panel 2: 12-Tone Chromagram (Harmonic Pitch Class Distribution)
     ax2 = axes[0, 1]
-    img2 = librosa.display.specshow(chroma, y_axis="chroma", x_axis="time", ax=ax2, cmap="cool")
+    img2 = librosa.display.specshow(chroma, y_axis="chroma", x_axis="time", sr=sr, ax=ax2, cmap="cool")
     ax2.set_title("02 // 12-TONE CHROMAGRAM (HARMONIC PITCH ENERGY)", fontsize=9.5, color="#b465da", fontweight="bold", fontfamily="monospace")
     ax2.set_facecolor("#0d111a")
     fig_dsp.colorbar(img2, ax=ax2, format="%0.1f")
@@ -452,93 +565,46 @@ def analyze_and_plot_dsp_suite(wav_bytes, emotion_vector):
     ax4.legend(loc="upper right", fontsize=8)
     ax4.grid(color="#1e2638", linestyle="--", linewidth=0.5)
 
-    # --- BUILD 6-AXIS PSYCHOACOUSTIC RADAR CHART ---
-    if not isinstance(emotion_vector, dict) or len(emotion_vector) < 4:
-        emotion_vector = {"Valence": 78, "Arousal": 88, "Tension": 64, "Melancholy": 52, "Drive": 91, "Warmth": 80}
-    
-    labels = list(emotion_vector.keys())
-    values = [float(v) for v in emotion_vector.values()]
-    values += values[:1]
-    angles = np.linspace(0, 2 * np.pi, len(labels), endpoint=False).tolist()
-    angles += angles[:1]
-
-    fig_radar, ax_r = plt.subplots(figsize=(4.5, 4.5), subplot_kw=dict(polar=True), facecolor="#080a10")
-    ax_r.set_facecolor("#0d111a")
-    ax_r.plot(angles, values, color="#00f2fe", linewidth=2.2)
-    ax_r.fill(angles, values, color="#00f2fe", alpha=0.25)
-    ax_r.set_xticks(angles[:-1])
-    ax_r.set_xticklabels(labels, color="#e2e8f0", fontsize=9, fontfamily="monospace", fontweight="bold")
-    ax_r.set_yticklabels([])
-    ax_r.grid(color="#263044", linestyle="--")
-    ax_r.spines["polar"].set_color("#00f2fe")
-    ax_r.set_title("PSYCHOACOUSTIC VECTOR", color="#00f2fe", fontsize=10, fontfamily="monospace", fontweight="bold", pad=15)
-
     metrics = {
         "lufs": f"{lufs_est} LUFS",
         "crest": f"{crest_db} dB",
         "centroid": f"{int(np.mean(cent))} Hz",
         "zcr": f"{round(float(np.mean(zcr)), 4)}",
-        "detected_bpm": f"{detected_bpm} BPM"
+        "detected_bpm": f"{detected_bpm} BPM",
     }
-    return fig_dsp, fig_radar, metrics
+    return fig_dsp, metrics
+
 
 def format_lyrics_html(lyrics_str):
-    """Formats lyrics into a glowing studio teleprompter box so they ALWAYS show cleanly."""
+    """Formats lyrics into a glowing studio teleprompter box with safe HTML escaping."""
+    import html
+
     if not lyrics_str or not lyrics_str.strip():
         return "<div class='lyric-container'>No lyrics generated.</div>"
-    
+
     html_lines = ["<div class='lyric-container'>"]
     for line in lyrics_str.split("\n"):
         clean = line.strip()
         if not clean:
             html_lines.append("<br>")
         elif clean.startswith("[") and clean.endswith("]"):
-            html_lines.append(f"<div><span class='lyric-tag'>{clean}</span></div>")
+            html_lines.append(f"<div><span class='lyric-tag'>{html.escape(clean)}</span></div>")
         else:
-            html_lines.append(f"<div>{clean}</div>")
+            html_lines.append(f"<div>{html.escape(clean)}</div>")
     html_lines.append("</div>")
     return "".join(html_lines)
-
 # ==========================================
 # 7. MAIN WORKSPACE
 # ==========================================
 st.markdown('<div class="hero-title">🎛️ AuraTune AI // DSP & Neural Music Workstation</div>', unsafe_allow_html=True)
-st.markdown('<div class="hero-sub">SYS_PIPELINE: LLM_LYRIC_SYNTH -> ACE_STEP_3.5B_DIFFUSION -> LIBROSA_HPSS_CHROMAGRAM_TELEMETRY</div>', unsafe_allow_html=True)
+st.markdown('<div class="hero-sub">SYS_PIPELINE: LLM_LYRIC_SYNTH -> ACE_STEP_DIFFUSION -> LIBROSA_HPSS_CHROMAGRAM_TELEMETRY</div>', unsafe_allow_html=True)
 
 user_prompt = st.text_area(
     "✨ Input Narrative / Emotional Seed Prompt:",
     placeholder="e.g., Standing under the stage lights in an empty venue after everyone else has gone home, plugging my guitar straight into a cranked tube amp...",
     height=105
 )
-with st.expander("🎧 Optional Audio Input (Style Reference / Audio Seed)", expanded=False):
-    uploaded_audio = st.file_uploader(
-        "Upload a reference track or musical riff (.wav, .mp3, .flac, .ogg)",
-        type=["wav", "mp3", "flac", "ogg"],
-        key="seed_audio_uploader"
-    )
-    audio_mode = "None"
-    seed_strength = 0.75
 
-    if uploaded_audio is not None:
-        st.audio(uploaded_audio)
-        col_m1, col_m2 = st.columns([1.2, 1])
-        with col_m1:
-            audio_mode = st.radio(
-                "How should AuraTune use this audio?",
-                ["Style Reference", "Audio Seed"],
-                horizontal=True,
-                help="Style Reference shapes the vibe/timbre. Audio Seed builds a full track around your clip."
-            )
-        with col_m2:
-            if audio_mode == "Audio Seed":
-                seed_strength = st.slider(
-                    "Seed Follow Strength",
-                    min_value=0.1,
-                    max_value=1.0,
-                    value=0.75,
-                    step=0.05,
-                    help="Higher sticks closer to your uploaded melody/rhythm; lower gives the model more freedom."
-                )
 if st.button("🚀 EXECUTE PIPELINE: SYNTHESIZE VOCALS, BAND & DSP TELEMETRY", use_container_width=True):
     if not api_key:
         st.error("⚠️ Paste your OpenRouter API key in the left sidebar first!")
@@ -548,127 +614,154 @@ if st.button("🚀 EXECUTE PIPELINE: SYNTHESIZE VOCALS, BAND & DSP TELEMETRY", u
         with st.spinner("🧠 [STAGE 1/3] Computing Psychoacoustic Emotion Vector, Harmonic Chords & Song Lyrics..."):
             try:
                 st.session_state.song_data = generate_song_plan(api_key, user_prompt, genre, instruments, vocal_style)
+                st.session_state.audio_bytes = None  # Clear previous track so audio & metadata never mismatch
             except Exception as e:
                 st.error(str(e))
                 st.stop()
 
         data = st.session_state.song_data
-        style_prompt = f"{genre}, {', '.join(instruments)}, {vocal_style}, {data.get('primary_emotion', 'emotional')}, {data.get('bpm', 110)} BPM, studio master, high fidelity"
+        prompt_parts = [
+            genre,
+            ", ".join(instruments),
+            vocal_style,
+            data.get("primary_emotion", "emotional"),
+            f"{data.get('bpm', 120)} BPM",
+            "studio master, high fidelity",
+        ]
+        style_prompt = ", ".join(part for part in prompt_parts if part and part.strip())
         is_inst = "instrumental" in vocal_style.lower()
 
-        with st.spinner("🎙️ [STAGE 2/3] ACE-Step 3.5B Diffusion Engine synthesizing Singing Vocals & Multi-Track Band (~35-55s)..."):
-            temp_audio_path = None
+        with st.spinner("🎙️ [STAGE 2/3] ACE-Step Diffusion Engine synthesizing Singing Vocals & Multi-Track Band (~35-55s)..."):
             try:
-                if uploaded_audio is not None and audio_mode != "None":
-                    ext = os.path.splitext(uploaded_audio.name)[1] or ".wav"
-                    with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-                        tmp.write(uploaded_audio.getvalue())
-                        temp_audio_path = tmp.name
-
                 st.session_state.audio_bytes = generate_real_ai_song_acestep(
                     style_prompt=style_prompt,
                     lyrics_text=data.get("lyrics", ""),
                     duration_sec=song_duration,
                     is_instrumental=is_inst,
                     hf_token=hf_token,
-                    audio_mode=audio_mode,
-                    uploaded_audio_path=temp_audio_path,
-                    seed_strength=seed_strength
+                    bpm=data.get("bpm", 120),
                 )
             except Exception as e:
                 st.error(f"Audio Synthesis Error ({type(e).__name__}): {e}")
-            finally:
-                if temp_audio_path and os.path.exists(temp_audio_path):
-                    os.remove(temp_audio_path)
+
+
 # ==========================================
 # 8. STUDIO OUTPUT & TECHNICAL TELEMETRY
 # ==========================================
-if st.session_state.song_data:
-    data = st.session_state.song_data
+if st.session_state.song_data or st.session_state.audio_bytes:
+    import html
+
+    data = st.session_state.song_data or {}
     st.divider()
-    
-    st.markdown(f"## 💿 MASTER TRACK // `{data.get('title', 'UNTITLED').upper()}`")
-    tags = data.get("style_tags", [genre] + instruments[:2])
-    tags_html = "".join([f'<span class="tag-pill">{t}</span>' for t in tags])
-    st.markdown(tags_html, unsafe_allow_html=True)
 
-    # Row 1: Primary Music Theory & Emotion Telemetry
-    c1, c2, c3, c4 = st.columns(4)
-    with c1:
-        st.markdown(f"""
-        <div class="studio-card">
-            <div class="card-label">🎭 Dominant Emotion</div>
-            <div class="card-value">{data.get('primary_emotion', 'Euphoric')}</div>
-            <div class="card-sub">CONFIDENCE: {data.get('emotion_score', 94)}%</div>
-        </div>
-        """, unsafe_allow_html=True)
-    with c2:
-        st.markdown(f"""
-        <div class="studio-card">
-            <div class="card-label">🎹 Harmonic Key</div>
-            <div class="card-value">{data.get('key_signature', 'E Minor')}</div>
-            <div class="card-sub">UNDERTONE: {data.get('secondary_emotion', 'Reflective')}</div>
-        </div>
-        """, unsafe_allow_html=True)
-    with c3:
-        st.markdown(f"""
-        <div class="studio-card">
-            <div class="card-label">⏱️ Target Tempo</div>
-            <div class="card-value">{data.get('bpm', 120)} BPM</div>
-            <div class="card-sub">METER: 4/4 STANDARD</div>
-        </div>
-        """, unsafe_allow_html=True)
-    with c4:
-        st.markdown(f"""
-        <div class="studio-card">
-            <div class="card-label">🎸 Chord Voicing</div>
-            <div class="card-value">{data.get('chords', 'Em - G - D - A')}</div>
-            <div class="card-sub">DIATONIC PROGRESSION</div>
-        </div>
-        """, unsafe_allow_html=True)
-
-    # Row 2: Master Playback + Radar Vector + Guaranteed Lyrics Teleprompter
-    col_left, col_mid, col_right = st.columns([1.4, 1.1, 1.5], gap="medium")
-
+    # Run DSP once if audio is available (works for both AI output and Section 3 Live Demo Backup)
+    fig_dsp = None
+    dsp_metrics = None
+    dsp_error = None
     if st.session_state.audio_bytes:
-        fig_dsp, fig_radar, dsp_metrics = analyze_and_plot_dsp_suite(
-            st.session_state.audio_bytes,
-            data.get("emotion_vector", {})
-        )
+        try:
+            fig_dsp, dsp_metrics = analyze_and_plot_dsp_suite(st.session_state.audio_bytes)
+        except Exception as e:
+            dsp_error = str(e)
+
+    if st.session_state.song_data:
+        title_raw = str(data.get("title", "UNTITLED"))
+        st.markdown(f"## 💿 MASTER TRACK // `{title_raw.upper()}`")
+        tags = data.get("style_tags") or ([genre] + instruments[:2])
+        tags_html = "".join(f'<span class="tag-pill">{html.escape(str(t))}</span>' for t in tags)
+        st.markdown(tags_html, unsafe_allow_html=True)
+
+        # Row 1: Primary Music Theory & Emotion Telemetry
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            st.markdown(f"""
+            <div class="studio-card">
+                <div class="card-label">🎭 Dominant Emotion</div>
+                <div class="card-value">{html.escape(str(data.get('primary_emotion', 'Euphoric')))}</div>
+                <div class="card-sub">CONFIDENCE: {html.escape(str(data.get('emotion_score', 94)))}%</div>
+            </div>
+            """, unsafe_allow_html=True)
+        with c2:
+            st.markdown(f"""
+            <div class="studio-card">
+                <div class="card-label">🎹 Harmonic Key</div>
+                <div class="card-value">{html.escape(str(data.get('key_signature', 'E Minor')))}</div>
+                <div class="card-sub">UNDERTONE: {html.escape(str(data.get('secondary_emotion', 'Reflective')))}</div>
+            </div>
+            """, unsafe_allow_html=True)
+        with c3:
+            measured_bpm_note = f"MEASURED: {dsp_metrics['detected_bpm']}" if dsp_metrics else "METER: 4/4 STANDARD"
+            st.markdown(f"""
+            <div class="studio-card">
+                <div class="card-label">⏱️ Target Tempo</div>
+                <div class="card-value">{html.escape(str(data.get('bpm', 120)))} BPM</div>
+                <div class="card-sub">{html.escape(measured_bpm_note)}</div>
+            </div>
+            """, unsafe_allow_html=True)
+        with c4:
+            st.markdown(f"""
+            <div class="studio-card">
+                <div class="card-label">🎸 Chord Voicing</div>
+                <div class="card-value">{html.escape(str(data.get('chords', 'Em - G - D - A')))}</div>
+                <div class="card-sub">DIATONIC PROGRESSION</div>
+            </div>
+            """, unsafe_allow_html=True)
+
+        # Row 2: Master Playback + Psychoacoustic Vector + Lyrics Teleprompter
+        col_left, col_mid, col_right = st.columns([1.4, 1.1, 1.5], gap="medium")
 
         with col_left:
             st.markdown("#### 🎧 Neural Master Bus")
-            audio_ext, audio_mime = detect_audio_format(st.session_state.audio_bytes)
-            st.audio(st.session_state.audio_bytes, format=audio_mime)
-            st.download_button(
-                f"⬇️ EXPORT MASTER (.{audio_ext.upper()})",
-                data=st.session_state.audio_bytes,
-                file_name=f"{data.get('title', 'song').replace(' ', '_')}_Master.{audio_ext}",
-                mime=audio_mime,
-                use_container_width=True
-            )
-            
-            st.write("")
-            st.markdown("#### 🎚️ Mastering & Signal Readout")
-            m_a, m_b = st.columns(2)
-            m_a.markdown(f"<div class='dsp-box'><div class='dsp-val'>{dsp_metrics['lufs']}</div><div class='dsp-lbl'>Integrated Loudness</div></div>", unsafe_allow_html=True)
-            m_b.markdown(f"<div class='dsp-box'><div class='dsp-val'>{dsp_metrics['crest']}</div><div class='dsp-lbl'>Dynamic Crest Factor</div></div>", unsafe_allow_html=True)
-            st.write("")
-            m_c, m_d = st.columns(2)
-            m_c.markdown(f"<div class='dsp-box'><div class='dsp-val'>{dsp_metrics['centroid']}</div><div class='dsp-lbl'>Spectral Centroid</div></div>", unsafe_allow_html=True)
-            m_d.markdown(f"<div class='dsp-box'><div class='dsp-val'>{dsp_metrics['zcr']}</div><div class='dsp-lbl'>Zero-Crossing Rate</div></div>", unsafe_allow_html=True)
+            if st.session_state.audio_bytes:
+                audio_ext, audio_mime = detect_audio_format(st.session_state.audio_bytes)
+                safe_filename = re.sub(r"[^A-Za-z0-9_-]+", "_", title_raw).strip("_") or "AuraTune_Track"
+                st.audio(st.session_state.audio_bytes, format=audio_mime)
+                st.download_button(
+                    f"⬇️ EXPORT MASTER (.{audio_ext.upper()})",
+                    data=st.session_state.audio_bytes,
+                    file_name=f"{safe_filename}_Master.{audio_ext}",
+                    mime=audio_mime,
+                    use_container_width=True
+                )
+
+                if dsp_metrics:
+                    st.write("")
+                    st.markdown("#### 🎚️ Mastering & Signal Readout")
+                    m_a, m_b = st.columns(2)
+                    m_a.markdown(f"<div class='dsp-box'><div class='dsp-val'>{dsp_metrics['lufs']}</div><div class='dsp-lbl'>Integrated Loudness</div></div>", unsafe_allow_html=True)
+                    m_b.markdown(f"<div class='dsp-box'><div class='dsp-val'>{dsp_metrics['crest']}</div><div class='dsp-lbl'>Dynamic Crest Factor</div></div>", unsafe_allow_html=True)
+                    st.write("")
+                    m_c, m_d = st.columns(2)
+                    m_c.markdown(f"<div class='dsp-box'><div class='dsp-val'>{dsp_metrics['centroid']}</div><div class='dsp-lbl'>Spectral Centroid</div></div>", unsafe_allow_html=True)
+                    m_d.markdown(f"<div class='dsp-box'><div class='dsp-val'>{dsp_metrics['zcr']}</div><div class='dsp-lbl'>Zero-Crossing Rate</div></div>", unsafe_allow_html=True)
+                elif dsp_error:
+                    st.warning(f"DSP analysis error: {dsp_error}")
+            else:
+                st.info("No audio on the master bus yet. Generate a track above or load a backup file from the sidebar.")
 
         with col_mid:
             st.markdown("#### 🕸️ Psychoacoustic Vector")
+            fig_radar = plot_psychoacoustic_radar(data.get("emotion_vector", {}))
             st.pyplot(fig_radar)
+            plt.close(fig_radar)
 
-    with col_right:
-        st.markdown("#### 📝 Vocal Teleprompter & Structure")
-        st.markdown(format_lyrics_html(data.get("lyrics", "")), unsafe_allow_html=True)
+        with col_right:
+            st.markdown("#### 📝 Vocal Teleprompter & Structure")
+            st.markdown(format_lyrics_html(data.get("lyrics", "")), unsafe_allow_html=True)
 
-    # Row 3: Full-Width 4-Panel Acoustic Engineering Oscilloscope Suite
-    if st.session_state.audio_bytes:
-        st.write("")
-        st.markdown("### 🔬 Multi-Track DSP & Spectral Decomposition Suite (`Librosa HPSS + STFT`)")
-        st.pyplot(fig_dsp)
-        
+    else:
+        # Backup-only DSP mode (user loaded a file in Section 3 before generating a song plan)
+        st.markdown("## 🎧 BACKUP MASTER BUS // `STANDALONE DSP ANALYSIS`")
+        audio_ext, audio_mime = detect_audio_format(st.session_state.audio_bytes)
+        st.audio(st.session_state.audio_bytes, format=audio_mime)
+        if dsp_metrics:
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.markdown(f"<div class='dsp-box'><div class='dsp-val'>{dsp_metrics['detected_bpm']}</div><div class='dsp-lbl'>Detected Tempo</div></div>", unsafe_allow_html=True)
+            m2.markdown(f"<div class='dsp-box'><div class='dsp-val'>{dsp_metrics['lufs']}</div><div class='dsp-lbl'>Integrated Loudness</div></div>", unsafe_allow_html=True)
+            m3.markdown(f"<div class='dsp-box'><div class='dsp-val'>{dsp_metrics['crest']}</div><div class='dsp-lbl'>Dynamic Crest Factor</div></div>", unsafe_allow_html=True)
+            m4.markdown(f"<div class='dsp-box'><div class='dsp-val'>{dsp_metrics['centroid']}</div><div class='dsp-lbl'>Spectral Centroid</div></div>", unsafe_allow_html=True)
+            m5.markdown(f"<div class='dsp-box'><div class='dsp-val'>{dsp_metrics['zcr']}</div><div class='dsp-lbl'>Zero-Crossing Rate</div></div>", unsafe_allow_html=True)
+        elif dsp_error:
+            st.warning(f"DSP analysis error: {dsp_error}")
+
+    # Row 3: Full-Width
