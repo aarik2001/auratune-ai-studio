@@ -1,6 +1,8 @@
 import streamlit as st
 from openai import OpenAI
-from gradio_client import Client
+from gradio_client import Client, handle_file
+import os
+import tempfile
 import json
 import re
 import io
@@ -176,6 +178,7 @@ st.markdown("""
 with st.sidebar:
     st.markdown("### 🎛️ DSP & AI RACK")
     api_key = st.text_input("🔑 OpenRouter API Key", type="password", placeholder="sk-or-v1-...")
+    hf_token = st.text_input("🤗 Hugging Face Token (Optional / ZeroGPU)", type="password", placeholder="hf_...")
     if api_key:
         st.success("⚡ Neural Engine Online")
     
@@ -285,51 +288,79 @@ def generate_song_plan(key, prompt, genre, instruments, vocal_vibe):
 # ==========================================
 # 5. ACE-STEP v1.5 NEURAL AUDIO SYNTHESIS
 # ==========================================
-def generate_real_ai_song_acestep(style_prompt, lyrics_text, duration_sec, is_instrumental=False):
+def detect_audio_format(audio_bytes):
+    """Auto-detects FLAC, WAV, or MP3 so playback and downloads always match the real file."""
+    if audio_bytes[:4] == b"fLaC":
+        return "flac", "audio/flac"
+    if audio_bytes[:4] == b"RIFF":
+        return "wav", "audio/wav"
+    return "mp3", "audio/mpeg"
+
+
+def generate_real_ai_song_acestep(
+    style_prompt,
+    lyrics_text,
+    duration_sec,
+    is_instrumental=False,
+    hf_token="",
+    audio_mode="None",
+    uploaded_audio_path=None,
+    seed_strength=0.75
+):
     import base64
     import os
     import urllib.request
 
     final_lyrics = "[Instrumental]" if is_instrumental else lyrics_text
-    client = Client("victor/ace-step-jam")
 
-    api_info = client.view_api(return_format="dict")
-    endpoints = api_info.get("named_endpoints", {})
-    target_api = "/generate" if "/generate" in endpoints else next(iter(endpoints.keys()))
+    if hf_token and hf_token.strip():
+        try:
+            client = Client("ACE-Music/Ace-Step-v1.5", token=hf_token.strip())
+        except TypeError:
+            client = Client("ACE-Music/Ace-Step-v1.5", hf_token=hf_token.strip())
+    else:
+        client = Client("ACE-Music/Ace-Step-v1.5")
 
-    kwargs = {}
-    for p in endpoints[target_api].get("parameters", []):
-        pname = p.get("parameter_name")
-        if not pname:
-            continue
-        low = pname.lower()
-        if low in ("prompt", "caption", "tags", "description"):
-            kwargs[pname] = style_prompt
-        elif "lyric" in low:
-            kwargs[pname] = final_lyrics
-        elif "duration" in low:
-            kwargs[pname] = float(duration_sec)
-        elif p.get("parameter_has_default"):
-            kwargs[pname] = p.get("parameter_default")
-        elif "step" in low:
-            kwargs[pname] = 8
-        elif "guidance" in low:
-            kwargs[pname] = 7.0
-        elif "seed" in low:
-            kwargs[pname] = -1
-        elif "lora" in low and "weight" in low:
-            kwargs[pname] = 1.0
-        elif "lora" in low:
-            kwargs[pname] = ""
+    gen_mode = "custom"
+    task_type = "text2music"
+    ref_audio = None
+    src_audio = None
 
-    result = client.predict(**kwargs, api_name=target_api)
+    if uploaded_audio_path and os.path.exists(uploaded_audio_path) and audio_mode != "None":
+        audio_handle = handle_file(uploaded_audio_path)
+        if audio_mode == "Style Reference":
+            ref_audio = audio_handle
+        elif audio_mode == "Audio Seed":
+            gen_mode = "cover"
+            task_type = "cover"
+            src_audio = audio_handle
 
-    item = result[0] if isinstance(result, (list, tuple)) else result
+    result = client.predict(
+        selected_model="acestep-v15-xl-turbo",
+        generation_mode=gen_mode,
+        simple_query_input="",
+        param_4=style_prompt,
+        param_5=final_lyrics,
+        param_9="unknown",
+        param_14=ref_audio,          # Style Reference audio
+        param_15=float(duration_sec),
+        param_16=1,
+        param_17=src_audio,          # Audio Seed source clip
+        param_18="",
+        param_22=float(seed_strength),
+        param_23=task_type,
+        param_30="flac",
+        param_47="vocals",
+        api_name="/generation_wrapper"
+    )
+
+    item = result[0] if isinstance(result, (list, tuple)) and len(result) > 0 else result
     if isinstance(item, dict):
         item = item.get("path") or item.get("audio") or item.get("url")
-    if isinstance(item, str) and item.strip().startswith("{"):
-        parsed = json.loads(item)
-        item = parsed.get("audio") or parsed.get("path") or item
+
+    if item is None:
+        status_msg = result[10] if isinstance(result, (list, tuple)) and len(result) > 10 else "No audio returned"
+        raise RuntimeError(f"ACE-Step returned no audio: {status_msg}")
 
     if isinstance(item, str) and "base64," in item:
         return base64.b64decode(item.split("base64,", 1)[1])
@@ -479,7 +510,35 @@ user_prompt = st.text_area(
     placeholder="e.g., Standing under the stage lights in an empty venue after everyone else has gone home, plugging my guitar straight into a cranked tube amp...",
     height=105
 )
+with st.expander("🎧 Optional Audio Input (Style Reference / Audio Seed)", expanded=False):
+    uploaded_audio = st.file_uploader(
+        "Upload a reference track or musical riff (.wav, .mp3, .flac, .ogg)",
+        type=["wav", "mp3", "flac", "ogg"],
+        key="seed_audio_uploader"
+    )
+    audio_mode = "None"
+    seed_strength = 0.75
 
+    if uploaded_audio is not None:
+        st.audio(uploaded_audio)
+        col_m1, col_m2 = st.columns([1.2, 1])
+        with col_m1:
+            audio_mode = st.radio(
+                "How should AuraTune use this audio?",
+                ["Style Reference", "Audio Seed"],
+                horizontal=True,
+                help="Style Reference shapes the vibe/timbre. Audio Seed builds a full track around your clip."
+            )
+        with col_m2:
+            if audio_mode == "Audio Seed":
+                seed_strength = st.slider(
+                    "Seed Follow Strength",
+                    min_value=0.1,
+                    max_value=1.0,
+                    value=0.75,
+                    step=0.05,
+                    help="Higher sticks closer to your uploaded melody/rhythm; lower gives the model more freedom."
+                )
 if st.button("🚀 EXECUTE PIPELINE: SYNTHESIZE VOCALS, BAND & DSP TELEMETRY", use_container_width=True):
     if not api_key:
         st.error("⚠️ Paste your OpenRouter API key in the left sidebar first!")
@@ -498,16 +557,29 @@ if st.button("🚀 EXECUTE PIPELINE: SYNTHESIZE VOCALS, BAND & DSP TELEMETRY", u
         is_inst = "instrumental" in vocal_style.lower()
 
         with st.spinner("🎙️ [STAGE 2/3] ACE-Step 3.5B Diffusion Engine synthesizing Singing Vocals & Multi-Track Band (~35-55s)..."):
+            temp_audio_path = None
             try:
+                if uploaded_audio is not None and audio_mode != "None":
+                    ext = os.path.splitext(uploaded_audio.name)[1] or ".wav"
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+                        tmp.write(uploaded_audio.getvalue())
+                        temp_audio_path = tmp.name
+
                 st.session_state.audio_bytes = generate_real_ai_song_acestep(
                     style_prompt=style_prompt,
                     lyrics_text=data.get("lyrics", ""),
                     duration_sec=song_duration,
-                    is_instrumental=is_inst
+                    is_instrumental=is_inst,
+                    hf_token=hf_token,
+                    audio_mode=audio_mode,
+                    uploaded_audio_path=temp_audio_path,
+                    seed_strength=seed_strength
                 )
             except Exception as e:
-             st.error(f"Audio Synthesis Error ({type(e).__name__}): {e}")
-
+                st.error(f"Audio Synthesis Error ({type(e).__name__}): {e}")
+            finally:
+                if temp_audio_path and os.path.exists(temp_audio_path):
+                    os.remove(temp_audio_path)
 # ==========================================
 # 8. STUDIO OUTPUT & TECHNICAL TELEMETRY
 # ==========================================
@@ -566,12 +638,13 @@ if st.session_state.song_data:
 
         with col_left:
             st.markdown("#### 🎧 Neural Master Bus")
-            st.audio(st.session_state.audio_bytes, format="audio/wav")
+            audio_ext, audio_mime = detect_audio_format(st.session_state.audio_bytes)
+            st.audio(st.session_state.audio_bytes, format=audio_mime)
             st.download_button(
-                "⬇️ EXPORT 44.1kHz MASTER (.WAV)",
+                f"⬇️ EXPORT MASTER (.{audio_ext.upper()})",
                 data=st.session_state.audio_bytes,
-                file_name=f"{data.get('title', 'song').replace(' ', '_')}_Master.wav",
-                mime="audio/wav",
+                file_name=f"{data.get('title', 'song').replace(' ', '_')}_Master.{audio_ext}",
+                mime=audio_mime,
                 use_container_width=True
             )
             
