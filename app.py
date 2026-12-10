@@ -1,4 +1,4 @@
-import base64
+﻿import base64
 import html
 import io
 import json
@@ -7,6 +7,7 @@ import re
 import tempfile
 import urllib.error
 import urllib.request
+import zipfile
 
 import librosa
 import librosa.display
@@ -30,6 +31,48 @@ if "song_data" not in st.session_state:
     st.session_state.song_data = None
 if "audio_bytes" not in st.session_state:
     st.session_state.audio_bytes = None
+if "history" not in st.session_state:
+    st.session_state.history = []
+if "prompt_text" not in st.session_state:
+    st.session_state.prompt_text = ""
+
+PROMPT_TEMPLATES = {
+    "Custom": {
+        "prompt": "",
+        "genre": "Blues Rock",
+        "instruments": ["Electric Guitar", "Bass Guitar", "Drums"],
+        "vocal_style": "male vocal, soulful, expressive, raspy rock singing",
+        "duration": 20,
+    },
+    "Neon City Pop (nostalgic)": {
+        "prompt": "Driving through neon-lit Tokyo streets after midnight, feeling nostalgic but hopeful about what's next.",
+        "genre": "Indie City Pop",
+        "instruments": ["Clean Stratocaster", "Bass Guitar", "Drums", "Synthesizer"],
+        "vocal_style": "female vocal, bright, upbeat, pop singing",
+        "duration": 20,
+    },
+    "Rainy Lo-Fi (calm)": {
+        "prompt": "Studying by a window on a rainy afternoon, calm and focused while the city blurs outside.",
+        "genre": "Lo-Fi Chillhop",
+        "instruments": ["Piano", "Bass Guitar", "Drums"],
+        "vocal_style": "instrumental only (no vocals)",
+        "duration": 20,
+    },
+    "Arena Rock (defiant)": {
+        "prompt": "Standing on a rooftop after a hard year, shouting back at doubt with loud guitars and unstoppable energy.",
+        "genre": "Alternative Rock",
+        "instruments": ["Electric Guitar", "Bass Guitar", "Drums"],
+        "vocal_style": "male vocal, energetic, melodic, clear rock singing",
+        "duration": 20,
+    },
+    "Dark Synth Chase (tense)": {
+        "prompt": "A midnight chase through empty tunnels, heart racing, shadows moving with every synth pulse.",
+        "genre": "Dark Synthwave",
+        "instruments": ["Synthesizer", "Bass Guitar", "Drums"],
+        "vocal_style": "instrumental only (no vocals)",
+        "duration": 20,
+    },
+}
 
 # ==========================================
 # 2. CLEAN STUDIO CSS
@@ -65,32 +108,44 @@ with st.sidebar:
     if api_key:
         ok, msg = validate_openrouter_key(api_key)
         if ok:
-            st.success(msg, icon="✅")
+            st.success(msg)
         else:
-            st.error(msg, icon="❌")
+            st.error(msg)
+
+    st.divider()
+    st.markdown("#### Presets")
+    preset_name = st.selectbox("Prompt template", list(PROMPT_TEMPLATES.keys()))
+    if st.button("Apply Preset", use_container_width=True):
+        p = PROMPT_TEMPLATES[preset_name]
+        st.session_state["prompt_text"] = p["prompt"]
+        st.session_state["genre_select"] = p["genre"]
+        st.session_state["instruments_select"] = p["instruments"]
+        st.session_state["vocal_select"] = p["vocal_style"]
+        st.session_state["duration_slider"] = p["duration"]
 
     st.divider()
     st.markdown("#### Musical Parameters")
-    genre = st.selectbox(
-        "Genre",
-        ["Blues Rock", "Alternative Rock", "Progressive Metal", "Indie City Pop", "Acoustic Ballad", "Lo-Fi Chillhop", "Dark Synthwave"],
-    )
-    instruments = st.multiselect(
-        "Instruments",
-        ["Electric Guitar", "Clean Stratocaster", "Acoustic Guitar", "Bass Guitar", "Drums", "Synthesizer", "Piano"],
-        default=["Electric Guitar", "Bass Guitar", "Drums"],
-    )
-    vocal_style = st.selectbox(
-        "Vocal Style",
-        [
-            "male vocal, soulful, expressive, raspy rock singing",
-            "male vocal, energetic, melodic, clear rock singing",
-            "female vocal, warm, emotional, soulful singing",
-            "female vocal, bright, upbeat, pop singing",
-            "instrumental only (no vocals)",
-        ],
-    )
-    song_duration = st.slider("Duration (seconds)", min_value=15, max_value=120, value=20, step=5)
+    genre_options = ["Blues Rock", "Alternative Rock", "Progressive Metal", "Indie City Pop", "Acoustic Ballad", "Lo-Fi Chillhop", "Dark Synthwave"]
+    instrument_options = ["Electric Guitar", "Clean Stratocaster", "Acoustic Guitar", "Bass Guitar", "Drums", "Synthesizer", "Piano"]
+    vocal_options = [
+        "male vocal, soulful, expressive, raspy rock singing",
+        "male vocal, energetic, melodic, clear rock singing",
+        "female vocal, warm, emotional, soulful singing",
+        "female vocal, bright, upbeat, pop singing",
+        "instrumental only (no vocals)",
+    ]
+    if "genre_select" not in st.session_state:
+        st.session_state["genre_select"] = "Blues Rock"
+    if "instruments_select" not in st.session_state:
+        st.session_state["instruments_select"] = ["Electric Guitar", "Bass Guitar", "Drums"]
+    if "vocal_select" not in st.session_state:
+        st.session_state["vocal_select"] = vocal_options[0]
+    if "duration_slider" not in st.session_state:
+        st.session_state["duration_slider"] = 20
+    genre = st.selectbox("Genre", genre_options, key="genre_select")
+    instruments = st.multiselect("Instruments", instrument_options, key="instruments_select")
+    vocal_style = st.selectbox("Vocal Style", vocal_options, key="vocal_select")
+    song_duration = st.slider("Duration (seconds)", min_value=15, max_value=120, step=5, key="duration_slider")
     st.caption("Free ZeroGPU: use 15-20s (longer can exceed daily quota).")
 
     st.divider()
@@ -542,6 +597,7 @@ user_prompt = st.text_area(
     "Prompt or concept",
     placeholder="e.g., Standing under stage lights in an empty room after rehearsal, plugging a guitar into a warm amp...",
     height=100,
+    key="prompt_text",
 )
 
 if st.button("Generate Track", use_container_width=True):
@@ -585,6 +641,19 @@ if st.button("Generate Track", use_container_width=True):
             except Exception as e:
                 st.error(f"Audio generation failed ({type(e).__name__}): {e}")
 
+        if st.session_state.song_data or st.session_state.audio_bytes:
+            hist = list(st.session_state.history)
+            hist.insert(0, {
+                "title": (st.session_state.song_data or {}).get("title", "Untitled Track"),
+                "prompt": user_prompt.strip(),
+                "genre": genre,
+                "duration": song_duration,
+                "song_data": st.session_state.song_data,
+                "audio_bytes": st.session_state.audio_bytes,
+                "is_demo": bool(st.session_state.get("audio_is_demo_fallback")),
+            })
+            st.session_state.history = hist[:8]
+
 # ==========================================
 # 8. OUTPUT & AUDIO ANALYSIS
 # ==========================================
@@ -607,6 +676,42 @@ if st.session_state.song_data or st.session_state.audio_bytes:
         tags = data.get("style_tags") or ([genre] + instruments[:2])
         tags_html = "".join(f'<span class="tag-chip">{html.escape(str(t))}</span>' for t in tags)
         st.markdown(tags_html, unsafe_allow_html=True)
+
+        safe_filename = re.sub(r"[^A-Za-z0-9_-]+", "_", title_raw).strip("_") or "song"
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            meta = {
+                "title": data.get("title"),
+                "prompt": st.session_state.get("prompt_text", ""),
+                "genre": genre,
+                "instruments": instruments,
+                "vocal_style": vocal_style,
+                "duration_sec": song_duration,
+                "song_plan": data,
+                "audio_is_demo_fallback": bool(st.session_state.get("audio_is_demo_fallback")),
+                "metrics": dsp_metrics,
+            }
+            zf.writestr(f"{safe_filename}_metadata.json", json.dumps(meta, ensure_ascii=False, indent=2))
+            zf.writestr(f"{safe_filename}_lyrics.txt", str(data.get("lyrics", "")))
+            if st.session_state.audio_bytes:
+                audio_ext, _ = detect_audio_format(st.session_state.audio_bytes)
+                zf.writestr(f"{safe_filename}.{audio_ext}", st.session_state.audio_bytes)
+            if fig_dsp is not None:
+                img_buf = io.BytesIO()
+                fig_dsp.savefig(img_buf, format="png", dpi=160, bbox_inches="tight", facecolor=fig_dsp.get_facecolor())
+                zf.writestr(f"{safe_filename}_analysis.png", img_buf.getvalue())
+            radar = plot_psychoacoustic_radar(data.get("emotion_vector", {}))
+            radar_buf = io.BytesIO()
+            radar.savefig(radar_buf, format="png", dpi=160, bbox_inches="tight", facecolor=radar.get_facecolor())
+            plt.close(radar)
+            zf.writestr(f"{safe_filename}_mood_radar.png", radar_buf.getvalue())
+        st.download_button(
+            "Download Bundle (.zip)",
+            data=zip_buf.getvalue(),
+            file_name=f"{safe_filename}_bundle.zip",
+            mime="application/zip",
+            use_container_width=False,
+        )
 
         c1, c2, c3, c4 = st.columns(4)
         with c1:
@@ -649,7 +754,6 @@ if st.session_state.song_data or st.session_state.audio_bytes:
             st.markdown("#### Audio Output")
             if st.session_state.audio_bytes:
                 audio_ext, audio_mime = detect_audio_format(st.session_state.audio_bytes)
-                safe_filename = re.sub(r"[^A-Za-z0-9_-]+", "_", title_raw).strip("_") or "song"
                 st.audio(st.session_state.audio_bytes, format=audio_mime)
                 st.download_button(
                     f"Download .{audio_ext.upper()}",
@@ -703,3 +807,22 @@ if st.session_state.song_data or st.session_state.audio_bytes:
         st.markdown("### Audio Feature Analysis")
         st.pyplot(fig_dsp)
         plt.close(fig_dsp)
+
+if st.session_state.history:
+    st.divider()
+    st.markdown("### Session History")
+    for i, item in enumerate(st.session_state.history):
+        label = f"{item.get('title','Untitled')} · {item.get('genre','')}{' · demo' if item.get('is_demo') else ''}"
+        with st.expander(label, expanded=(i == 0)):
+            if item.get("prompt"):
+                st.caption(item["prompt"])
+            if item.get("audio_bytes"):
+                aext, amime = detect_audio_format(item["audio_bytes"])
+                st.audio(item["audio_bytes"], format=amime)
+            if st.button("Load this version", key=f"load_hist_{i}"):
+                st.session_state.song_data = item.get("song_data")
+                st.session_state.audio_bytes = item.get("audio_bytes")
+                st.session_state["audio_is_demo_fallback"] = bool(item.get("is_demo"))
+                st.rerun()
+
+
